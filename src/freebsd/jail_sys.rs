@@ -42,8 +42,16 @@ pub struct JailInfo {
 }
 
 fn deserialize_jid<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    let s: &str = serde::Deserialize::deserialize(deserializer)?;
-    s.parse().map_err(serde::de::Error::custom)
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Jid {
+        Number(i32),
+        Text(String),
+    }
+    match Jid::deserialize(deserializer)? {
+        Jid::Number(jid) => Ok(jid),
+        Jid::Text(s) => s.parse().map_err(serde::de::Error::custom),
+    }
 }
 
 /// Low-level jail operations. Shells out to `jail(8)` / `jls(8)` / `jexec(8)`.
@@ -114,9 +122,16 @@ impl JailSys {
 
     /// List running jails via `jls --libxo json`.
     pub fn list() -> Result<Vec<JailInfo>, JailError> {
-        let output = std::process::Command::new("jls")
-            .args(["--libxo", "json", "-n", "-q"])
-            .output()?;
+        Self::list_inner(false)
+    }
+
+    fn list_inner(include_dying: bool) -> Result<Vec<JailInfo>, JailError> {
+        let mut command = std::process::Command::new("jls");
+        command.args(["--libxo", "json", "-n", "-q"]);
+        if include_dying {
+            command.arg("-d");
+        }
+        let output = command.output()?;
 
         if !output.status.success() {
             return Err(JailError::CommandFailed(
@@ -125,6 +140,26 @@ impl JailSys {
         }
 
         parse_jail_list(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// jls normally hides dying prisons, which can still hold the root vnode.
+    pub fn wait_removed(name: &str, root: &std::path::Path) -> Result<(), JailError> {
+        let absent = wait_until_absent(
+            51,
+            || {
+                Ok(Self::list_inner(true)?
+                    .iter()
+                    .any(|j| j.name == name || std::path::Path::new(&j.path) == root))
+            },
+            || std::thread::sleep(std::time::Duration::from_millis(200)),
+        )?;
+        if !absent {
+            return Err(JailError::CommandFailed(format!(
+                "jail '{name}' is still present or dying after shutdown; root {} cannot be reused yet (inspect jls -d)",
+                root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Execute a command inside a jail.
@@ -236,6 +271,22 @@ fn parse_jail_list(stdout: &str) -> Result<Vec<JailInfo>, JailError> {
     Ok(parsed.jail_information.jail)
 }
 
+fn wait_until_absent(
+    attempts: usize,
+    mut present: impl FnMut() -> Result<bool, JailError>,
+    mut wait: impl FnMut(),
+) -> Result<bool, JailError> {
+    for attempt in 0..attempts.max(1) {
+        if !present()? {
+            return Ok(true);
+        }
+        if attempt + 1 < attempts {
+            wait();
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod jail_list_tests {
     use super::*;
@@ -250,5 +301,44 @@ mod jail_list_tests {
         }
         assert!(parse_jail_list("invalid").is_err());
         assert!(parse_jail_list("{}").is_err());
+    }
+
+    #[test]
+    fn jid_accepts_both_numeric_and_text_libxo_output() {
+        for jid in ["1", "\"1\""] {
+            let json = format!(
+                r#"{{"jail-information":{{"jail":[{{"jid":{jid},"name":"app","path":"/jails/app/root"}}]}}}}"#
+            );
+            assert_eq!(parse_jail_list(&json).expect("libxo jid")[0].jid, 1);
+        }
+    }
+
+    #[test]
+    fn shutdown_wait_includes_dying_period_and_has_a_limit() {
+        let mut probes = 0;
+        let mut waits = 0;
+        assert!(
+            wait_until_absent(
+                4,
+                || {
+                    probes += 1;
+                    Ok(probes < 3)
+                },
+                || waits += 1
+            )
+            .expect("shutdown")
+        );
+        assert_eq!((probes, waits), (3, 2));
+        let mut waits = 0;
+        assert!(!wait_until_absent(3, || Ok(true), || waits += 1).expect("stuck jail"));
+        assert_eq!(waits, 2);
+        assert!(
+            wait_until_absent(
+                3,
+                || Err(JailError::Parse("bad jls output".into())),
+                || panic!("must not retry failed queries")
+            )
+            .is_err()
+        );
     }
 }

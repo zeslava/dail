@@ -240,14 +240,7 @@ impl BuildExecutor {
         unmount_result?;
         stop_result?;
         if mode == BuildMode::Full && global.storage_backend == StorageKind::Zfs {
-            if crate::freebsd::jail_sys::JailSys::list()?
-                .iter()
-                .any(|j| j.name == name)
-            {
-                return Err(DailError::Build(format!(
-                    "build jail '{name}' remains in the kernel; refusing to publish cache"
-                )));
-            }
+            crate::freebsd::jail_sys::JailSys::wait_removed(&name, &root)?;
             ensure_unmounted(&root)?;
             let state = lifecycle
                 .get(&name)

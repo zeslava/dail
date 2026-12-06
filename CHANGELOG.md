@@ -14,6 +14,7 @@
 - Full `build` publishes a clean snapshot before application startup; `rm` preserves build cache.
 
 ### Fixed
+- Wait for dying jails and transiently busy ZFS roots before publishing build cache; unmount before `rename -u` so failed publication leaves a busy working root in place.
 - Thick ZFS roots and thin/thick snapshots/clones now target the actual child root dataset with explicit mountpoints.
 - Repeated service generation replaces managed rc.d, rc.conf, and environment entries; service user setup is idempotent and UID/GID changes are rejected before fast replacement.
 - Register cloned jail roots without creating a second filesystem over the clone.

@@ -219,6 +219,21 @@ fn freebsd_cache_roundtrip() {
             std::path::PathBuf::from(Zfs::get_mountpoint(&root_dataset).expect("mountpoint")),
             root
         );
+        // A host process retaining its cwd reproduces the busy filesystem error.
+        // The build-root unmount must wait for that reference, without -f.
+        let mut holder = Command::new("/bin/sleep")
+            .arg("1")
+            .current_dir(&root)
+            .spawn()
+            .expect("temporary cwd holder");
+        let unmount = Zfs::unmount_build_root(&root_dataset);
+        holder.wait().expect("cwd holder exit");
+        unmount.expect("busy root eventually released");
+        assert_eq!(
+            Zfs::get_property(&root_dataset, "mounted").expect("mounted state"),
+            "no"
+        );
+        command("zfs", &["mount", &root_dataset]);
         inspect_snapshot(&global, &cli, &context.join("inspection"), "first");
         lifecycle.start(jail_name).expect("runtime start");
         let status = lifecycle

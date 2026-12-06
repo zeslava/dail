@@ -63,6 +63,7 @@ pub trait CacheZfs {
     fn exists(&self, dataset: &str) -> Result<bool, DailError>;
     fn guid(&self, snapshot: &str) -> Result<String, DailError>;
     fn parent(&self, dataset: &str) -> Result<(), DailError>;
+    fn unmount_root(&self, dataset: &str) -> Result<(), DailError>;
     fn rename(&self, source: &str, target: &str) -> Result<(), DailError>;
     fn mountpoint_none(&self, dataset: &str) -> Result<(), DailError>;
     fn snapshot(&self, dataset: &str) -> Result<(), DailError>;
@@ -85,8 +86,11 @@ impl CacheZfs for SystemZfs {
         }
         Ok(())
     }
+    fn unmount_root(&self, dataset: &str) -> Result<(), DailError> {
+        Ok(Zfs::unmount_build_root(dataset)?)
+    }
     fn rename(&self, source: &str, target: &str) -> Result<(), DailError> {
-        Ok(Zfs::rename(source, target)?)
+        Ok(Zfs::rename_unmounted(source, target)?)
     }
     fn mountpoint_none(&self, dataset: &str) -> Result<(), DailError> {
         Ok(Zfs::set_property(dataset, "mountpoint", "none")?)
@@ -252,6 +256,13 @@ impl<Z: CacheZfs> BuildCache<'_, Z> {
         };
         self.zfs.parent(&self.parent()?)?;
         self.write_metadata(&metadata)?; // durable recovery marker BEFORE moving the root
+        tracing::info!("Publishing build cache for '{}' from {}", self.name, source);
+        // A busy root must fail before it leaves the working jail's namespace.
+        // rename -u then leaves it unmounted until the replacement clone is ready.
+        self.zfs.unmount_root(source).map_err(|e| DailError::Build(format!(
+            "cannot unmount completed build at {} for cache publication; working dataset remains at {source}: {e}. Inspect `jls -d` and `fstat -f {}` before retrying",
+            root.display(), root.display()
+        )))?;
         self.zfs.rename(source, &dataset)?;
         self.zfs.mountpoint_none(&dataset)?;
         self.zfs.snapshot(&dataset)?;
@@ -260,6 +271,7 @@ impl<Z: CacheZfs> BuildCache<'_, Z> {
         metadata.pending = false;
         self.write_metadata(&metadata)?;
         atomic_json(&self.dir().join("current.json"), &generation)?;
+        tracing::info!("Build cache saved: {}@ready", dataset);
         if let Err(e) = self.prune(false) {
             tracing::warn!("Build succeeded; cache retention failed: {e}");
         }
@@ -366,6 +378,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         datasets: BTreeSet<String>,
+        mounted: BTreeSet<String>,
         origins: BTreeMap<String, String>,
         holds: BTreeSet<String>,
         fail: Option<&'static str>,
@@ -385,14 +398,14 @@ mod tests {
         fn drop_working(&self) {
             let mut s = self.0.borrow_mut();
             s.datasets.remove("tank/dail/jails/app/root");
+            s.mounted.remove("tank/dail/jails/app/root");
             s.origins.remove("tank/dail/jails/app/root");
         }
         fn fresh_root(&self) {
             self.drop_working();
-            self.0
-                .borrow_mut()
-                .datasets
-                .insert("tank/dail/jails/app/root".into());
+            let mut s = self.0.borrow_mut();
+            s.datasets.insert("tank/dail/jails/app/root".into());
+            s.mounted.insert("tank/dail/jails/app/root".into());
         }
     }
     impl CacheZfs for FakeZfs {
@@ -406,14 +419,24 @@ mod tests {
             self.0.borrow_mut().datasets.insert(name.into());
             Ok(())
         }
+        fn unmount_root(&self, name: &str) -> Result<(), DailError> {
+            self.step("unmount")?;
+            self.0.borrow_mut().mounted.remove(name);
+            Ok(())
+        }
         fn rename(&self, source: &str, target: &str) -> Result<(), DailError> {
             self.step("rename")?;
             let mut s = self.0.borrow_mut();
+            assert!(
+                !s.mounted.contains(source),
+                "must unmount before moving a build root"
+            );
             assert!(s.datasets.remove(source));
             s.datasets.insert(target.into());
             Ok(())
         }
-        fn mountpoint_none(&self, _: &str) -> Result<(), DailError> {
+        fn mountpoint_none(&self, name: &str) -> Result<(), DailError> {
+            assert!(!self.0.borrow().mounted.contains(name));
             self.step("mountpoint")
         }
         fn snapshot(&self, name: &str) -> Result<(), DailError> {
@@ -427,6 +450,7 @@ mod tests {
             assert!(s.datasets.contains(snap));
             assert!(!s.datasets.contains(target));
             s.datasets.insert(target.into());
+            s.mounted.insert(target.into());
             s.origins.insert(target.into(), snap.into());
             Ok(())
         }
@@ -510,7 +534,7 @@ mod tests {
         assert!(!metadata.pending);
         assert_eq!(
             cache.zfs.0.borrow().calls,
-            ["rename", "mountpoint", "snapshot", "clone"]
+            ["unmount", "rename", "mountpoint", "snapshot", "clone"]
         );
         cache.zfs.fresh_root();
         publish(&cache).expect("replacement");
@@ -540,7 +564,7 @@ mod tests {
     }
     #[test]
     fn failed_publication_keeps_previous_cache_and_recovers_interrupted_generations() {
-        for failure in ["rename", "mountpoint", "snapshot", "clone"] {
+        for failure in ["unmount", "rename", "mountpoint", "snapshot", "clone"] {
             let temp = tempfile::tempdir().expect("tempdir");
             let global = global(temp.path());
             let cache = fixture(&global);
@@ -549,6 +573,26 @@ mod tests {
             cache.zfs.fresh_root();
             cache.zfs.0.borrow_mut().fail = Some(failure);
             assert!(publish(&cache).is_err());
+            if failure == "unmount" {
+                assert!(
+                    cache
+                        .zfs
+                        .exists("tank/dail/jails/app/root")
+                        .expect("working root preserved")
+                );
+                assert_eq!(
+                    cache.zfs.0.borrow().calls.last().map(String::as_str),
+                    Some("unmount")
+                );
+                assert!(
+                    cache
+                        .zfs
+                        .0
+                        .borrow()
+                        .mounted
+                        .contains("tank/dail/jails/app/root")
+                );
+            }
             assert_eq!(cache.current().expect("pointer"), previous);
             assert!(cache.lookup(&config()).expect("old cache").is_some());
             assert!(cache.entries().expect("entries").iter().any(|e| e.pending));
