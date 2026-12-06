@@ -1,6 +1,11 @@
 //! Ignored tests: real FreeBSD jail/ZFS operations in a disposable file-backed pool.
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::cache::{BuildCache, Metadata};
 use super::dailfile::Dailfile;
@@ -122,6 +127,67 @@ fn inspect_snapshot(config: &GlobalConfig, jail: &JailConfig, path: &Path, tag: 
     Zfs::destroy_dataset(&clone, true).expect("destroy inspection clone");
 }
 
+/// Keep HTTP alive until fetch closes it, so RUN leaves client-side network
+/// references behind just like package downloads. No external server is needed.
+struct HttpFixture {
+    address: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+impl HttpFixture {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("HTTP fixture listener");
+        let address = listener.local_addr().expect("HTTP fixture address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                let (mut connection, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                connection.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let size = connection.read(&mut buffer)?;
+                    if size == 0 || request.len() > 16384 {
+                        return Err(std::io::Error::other("invalid HTTP fixture request"));
+                    }
+                    request.extend_from_slice(&buffer[..size]);
+                }
+                connection.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\nx",
+                )?;
+                while connection.read(&mut buffer)? != 0 {}
+            }
+            Ok(())
+        });
+        Self {
+            address,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+impl Drop for HttpFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take()
+            && !matches!(worker.join(), Ok(Ok(())))
+        {
+            eprintln!("HTTP fixture failed");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires FreeBSD root, ZFS and base download; creates disposable file-backed pool"]
 fn freebsd_cache_roundtrip() {
@@ -169,6 +235,7 @@ fn freebsd_cache_roundtrip() {
         .prepare_base(&global, &global.default_base)
         .expect("download base");
     let mut lifecycle = JailLifecycle::new(global.clone()).expect("lifecycle");
+    let http = HttpFixture::new();
     std::fs::create_dir_all(global.pkg_cache_dir()).expect("pkg cache");
     std::fs::write(
         global.pkg_cache_dir().join("test-package"),
@@ -195,8 +262,8 @@ fn freebsd_cache_roundtrip() {
         std::fs::write(data.join("persistent"), "host data").expect("host data");
         std::fs::write(context.join("binary"), "version one").expect("binary");
         let recipe_text = format!(
-            "FROM {}\nRUN echo full > /build-marker\nCOPY binary /app.bin\nSERVICE app -- /bin/sleep 300\nCMD echo runtime > /runtime-marker; sleep 300\n",
-            global.default_base
+            "FROM {}\nRUN fetch -q -o /dev/null http://{}/\nRUN echo full > /build-marker\nCOPY binary /app.bin\nSERVICE app -- /bin/sleep 300\nCMD echo runtime > /runtime-marker; sleep 300\n",
+            global.default_base, http.address
         );
         let recipe = Dailfile::parse(&recipe_text).expect("recipe");
         let mut cli = JailConfig::new(jail_name.into());

@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+// TCP credentials can keep a removed prison alive through TIME_WAIT (often
+// 2 * net.inet.tcp.msl). A short process-exit timeout does not cover that phase.
+const JAIL_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
+const JAIL_RELEASE_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum JailError {
@@ -144,18 +150,33 @@ impl JailSys {
 
     /// jls normally hides dying prisons, which can still hold the root vnode.
     pub fn wait_removed(name: &str, root: &std::path::Path) -> Result<(), JailError> {
+        let started = Instant::now();
+        let mut next_notice = Duration::ZERO;
         let absent = wait_until_absent(
-            51,
+            JAIL_RELEASE_TIMEOUT,
             || {
-                Ok(Self::list_inner(true)?
+                let present = Self::list_inner(true)?
                     .iter()
-                    .any(|j| j.name == name || std::path::Path::new(&j.path) == root))
+                    .any(|j| j.name == name || std::path::Path::new(&j.path) == root);
+                let elapsed = started.elapsed();
+                if present && elapsed >= next_notice {
+                    tracing::info!(
+                        "Waiting for jail '{}' to release kernel references ({}s / {}s); network connections may still be in TIME_WAIT",
+                        name,
+                        elapsed.as_secs(),
+                        JAIL_RELEASE_TIMEOUT.as_secs()
+                    );
+                    next_notice = elapsed + Duration::from_secs(10);
+                }
+                Ok(present)
             },
-            || std::thread::sleep(std::time::Duration::from_millis(200)),
+            std::thread::sleep,
+            || started.elapsed(),
         )?;
         if !absent {
             return Err(JailError::CommandFailed(format!(
-                "jail '{name}' is still present or dying after shutdown; root {} cannot be reused yet (inspect jls -d)",
+                "jail '{name}' is still present or dying after {} seconds; root {} cannot be reused yet (inspect jls -d and socket references)",
+                JAIL_RELEASE_TIMEOUT.as_secs(),
                 root.display()
             )));
         }
@@ -272,19 +293,21 @@ fn parse_jail_list(stdout: &str) -> Result<Vec<JailInfo>, JailError> {
 }
 
 fn wait_until_absent(
-    attempts: usize,
+    timeout: Duration,
     mut present: impl FnMut() -> Result<bool, JailError>,
-    mut wait: impl FnMut(),
+    mut wait: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
 ) -> Result<bool, JailError> {
-    for attempt in 0..attempts.max(1) {
+    loop {
         if !present()? {
             return Ok(true);
         }
-        if attempt + 1 < attempts {
-            wait();
+        let remaining = timeout.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
         }
+        wait(JAIL_RELEASE_POLL.min(remaining));
     }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -315,30 +338,64 @@ mod jail_list_tests {
 
     #[test]
     fn shutdown_wait_includes_dying_period_and_has_a_limit() {
+        use std::cell::Cell;
+        let clock = Cell::new(Duration::ZERO);
         let mut probes = 0;
         let mut waits = 0;
         assert!(
             wait_until_absent(
-                4,
+                JAIL_RELEASE_TIMEOUT,
                 || {
                     probes += 1;
                     Ok(probes < 3)
                 },
-                || waits += 1
+                |delay| {
+                    waits += 1;
+                    clock.set(clock.get() + delay);
+                },
+                || clock.get(),
             )
             .expect("shutdown")
         );
         assert_eq!((probes, waits), (3, 2));
-        let mut waits = 0;
-        assert!(!wait_until_absent(3, || Ok(true), || waits += 1).expect("stuck jail"));
-        assert_eq!(waits, 2);
+        clock.set(Duration::ZERO);
+        assert!(
+            !wait_until_absent(
+                JAIL_RELEASE_TIMEOUT,
+                || Ok(true),
+                |delay| clock.set(clock.get() + delay),
+                || clock.get()
+            )
+            .expect("stuck jail")
+        );
+        assert_eq!(clock.get(), JAIL_RELEASE_TIMEOUT);
         assert!(
             wait_until_absent(
-                3,
+                JAIL_RELEASE_TIMEOUT,
                 || Err(JailError::Parse("bad jls output".into())),
-                || panic!("must not retry failed queries")
+                |_| panic!("must not retry failed queries"),
+                || Duration::ZERO,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn shutdown_wait_allows_network_references_to_outlive_the_old_ten_second_limit() {
+        use std::cell::Cell;
+        for seconds in [20, 65] {
+            let clock = Cell::new(Duration::ZERO);
+            let network_release = Duration::from_secs(seconds);
+            assert!(
+                wait_until_absent(
+                    JAIL_RELEASE_TIMEOUT,
+                    || Ok(clock.get() < network_release),
+                    |delay| clock.set(clock.get() + delay),
+                    || clock.get()
+                )
+                .expect("network references released")
+            );
+            assert_eq!(clock.get(), network_release);
+        }
     }
 }
