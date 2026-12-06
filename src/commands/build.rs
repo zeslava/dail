@@ -13,7 +13,7 @@ Examples:
   dail build https://github.com/user/repo.git --name app   Build from git repo
   dail build https://github.com/user/repo//jails/web --name web   Build from subdirectory")]
 pub struct BuildArgs {
-    /// Path to .dail file or git URL
+    /// .dail file or git URL; always runs the full recipe and publishes ZFS build cache
     pub dailfile: String,
     /// Jail name
     #[arg(long)]

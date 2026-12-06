@@ -29,9 +29,48 @@ impl Zfs {
         run_zfs(&["snapshot", &snap])
     }
 
-    /// Clone a snapshot to a new dataset.
-    pub fn clone(snapshot: &str, target: &str) -> Result<(), ZfsError> {
-        run_zfs(&["clone", snapshot, target])
+    pub fn create_at(name: &str, mountpoint: &std::path::Path) -> Result<(), ZfsError> {
+        run_zfs(&[
+            "create",
+            "-p",
+            "-o",
+            &format!("mountpoint={}", mountpoint.display()),
+            name,
+        ])
+    }
+
+    pub fn clone_at(
+        snapshot: &str,
+        target: &str,
+        mountpoint: &std::path::Path,
+    ) -> Result<(), ZfsError> {
+        run_zfs(&[
+            "clone",
+            "-o",
+            &format!("mountpoint={}", mountpoint.display()),
+            snapshot,
+            target,
+        ])
+    }
+
+    pub fn rename(source: &str, target: &str) -> Result<(), ZfsError> {
+        run_zfs(&["rename", source, target])
+    }
+
+    pub fn set_property(dataset: &str, property: &str, value: &str) -> Result<(), ZfsError> {
+        run_zfs(&["set", &format!("{property}={value}"), dataset])
+    }
+
+    pub fn holds(snapshot: &str) -> Result<String, ZfsError> {
+        let output = std::process::Command::new("zfs")
+            .args(["holds", "-H", snapshot])
+            .output()?;
+        if !output.status.success() {
+            return Err(ZfsError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     /// Get a ZFS property value for a dataset.
@@ -62,13 +101,10 @@ impl Zfs {
 
         Ok(output.status.success())
     }
-
 }
 
 fn run_zfs(args: &[&str]) -> Result<(), ZfsError> {
-    let output = std::process::Command::new("zfs")
-        .args(args)
-        .output()?;
+    let output = std::process::Command::new("zfs").args(args).output()?;
 
     if !output.status.success() {
         return Err(ZfsError::CommandFailed(

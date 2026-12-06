@@ -62,7 +62,7 @@ enum Commands {
     Top(commands::top::TopArgs),
     /// List available presets
     Preset(commands::preset::PresetArgs),
-    /// Manage build cache
+    /// Manage pkg cache and ZFS build generations
     Cache {
         #[command(subcommand)]
         action: CacheAction,
@@ -86,8 +86,21 @@ Static completions (subcommands only, no live jail names):
 
 #[derive(Subcommand)]
 enum CacheAction {
-    /// Remove cached packages
-    Clean,
+    /// Remove cached packages, or all unused build generations with --build
+    Clean {
+        #[arg(long)]
+        build: bool,
+    },
+    /// List build generations, current status, and clone/hold retention reasons
+    List {
+        #[arg(long, required = true)]
+        build: bool,
+    },
+    /// Remove old build generations without clones or holds
+    Prune {
+        #[arg(long, required = true)]
+        build: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -169,7 +182,9 @@ fn main() -> anyhow::Result<()> {
         Commands::Top(args) => commands::top::run(args)?,
         Commands::Preset(args) => commands::preset::run(args)?,
         Commands::Cache { action } => match action {
-            CacheAction::Clean => commands::cache::clean()?,
+            CacheAction::Clean { build } => commands::cache::clean(build)?,
+            CacheAction::List { .. } => commands::cache::builds(commands::cache::Action::List)?,
+            CacheAction::Prune { .. } => commands::cache::builds(commands::cache::Action::Prune)?,
         },
         Commands::Completions { shell: Some(shell) } => {
             clap_complete::generate(shell, &mut Cli::command(), "dail", &mut std::io::stdout());
@@ -193,4 +208,20 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    #[test]
+    fn run_flags_conflict_and_build_cache_commands_parse() {
+        assert!(
+            Cli::try_parse_from(["dail", "run", "app.dail", "--rebuild", "--recreate"]).is_err()
+        );
+        for action in ["list", "prune", "clean"] {
+            assert!(Cli::try_parse_from(["dail", "cache", action, "--build"]).is_ok());
+        }
+        assert!(Cli::try_parse_from(["dail", "cache", "clean"]).is_ok());
+        assert!(Cli::try_parse_from(["dail", "cache", "prune"]).is_err());
+    }
 }

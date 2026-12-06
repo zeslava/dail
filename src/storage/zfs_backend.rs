@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::error::DailError;
 use crate::freebsd::zfs::Zfs;
-use crate::jail::config::{GlobalConfig, JailConfig, JailType};
+use crate::jail::config::{GlobalConfig, JailConfig};
 use crate::jail::state::JailState;
 use crate::storage::StorageBackend;
 
@@ -16,14 +16,28 @@ impl ZfsBackend {
             .ok_or_else(|| DailError::Config("zfs_pool not configured".to_string()))
     }
 
-    fn base_dataset(config: &GlobalConfig, release: &str) -> Result<String, DailError> {
+    pub fn base_dataset(config: &GlobalConfig, release: &str) -> Result<String, DailError> {
         let pool = Self::pool(config)?;
         Ok(format!("{pool}/dail/bases/{release}"))
     }
 
-    fn jail_dataset(config: &GlobalConfig, name: &str) -> Result<String, DailError> {
+    pub fn jail_dataset(config: &GlobalConfig, name: &str) -> Result<String, DailError> {
         let pool = Self::pool(config)?;
         Ok(format!("{pool}/dail/jails/{name}"))
+    }
+    pub fn root_dataset(config: &GlobalConfig, state: &JailState) -> Result<String, DailError> {
+        let parent = Self::jail_dataset(config, state.name())?;
+        for candidate in [format!("{parent}/root"), parent] {
+            if Zfs::dataset_exists(&candidate)?
+                && std::path::Path::new(&Zfs::get_mountpoint(&candidate)?) == state.root_path
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(DailError::Storage(format!(
+            "cannot identify ZFS dataset for actual root {}",
+            state.root_path.display()
+        )))
     }
 }
 
@@ -130,21 +144,14 @@ impl StorageBackend for ZfsBackend {
 
         let jail_dataset = Self::jail_dataset(config, &jail_config.name)?;
 
-        match jail_config.jail_type {
-            JailType::Thick => {
-                let snapshot = format!("{base_dataset}@base");
-                Zfs::clone(&snapshot, &jail_dataset)?;
-            }
-            JailType::Thin => {
-                Zfs::create_dataset(&jail_dataset)?;
-                let root_dataset = format!("{jail_dataset}/root");
-                let snapshot = format!("{base_dataset}@base");
-                Zfs::clone(&snapshot, &root_dataset)?;
-            }
-        }
-
-        let mountpoint = Zfs::get_mountpoint(&jail_dataset)?;
-        Ok(PathBuf::from(mountpoint).join("root"))
+        // Both types keep the actual filesystem in a child dataset. A snapshot of
+        // the container dataset never includes the contents of this child.
+        let jail_dir = config.jails_dir().join(&jail_config.name);
+        Zfs::create_at(&jail_dataset, &jail_dir)?;
+        let root_dataset = format!("{jail_dataset}/root");
+        let root = jail_dir.join("root");
+        Zfs::clone_at(&format!("{base_dataset}@base"), &root_dataset, &root)?;
+        Ok(root)
     }
 
     fn destroy(&self, config: &GlobalConfig, state: &JailState) -> Result<(), DailError> {
@@ -161,7 +168,7 @@ impl StorageBackend for ZfsBackend {
         state: &JailState,
         tag: &str,
     ) -> Result<(), DailError> {
-        let dataset = Self::jail_dataset(config, state.name())?;
+        let dataset = Self::root_dataset(config, state)?;
         Zfs::snapshot(&dataset, tag)?;
         Ok(())
     }
@@ -173,11 +180,13 @@ impl StorageBackend for ZfsBackend {
         snapshot_tag: &str,
         new_name: &str,
     ) -> Result<PathBuf, DailError> {
-        let source_dataset = Self::jail_dataset(config, source.name())?;
+        let source_dataset = Self::root_dataset(config, source)?;
         let target_dataset = Self::jail_dataset(config, new_name)?;
         let snapshot = format!("{source_dataset}@{snapshot_tag}");
-        Zfs::clone(&snapshot, &target_dataset)?;
-        let mountpoint = Zfs::get_mountpoint(&target_dataset)?;
-        Ok(PathBuf::from(mountpoint))
+        let jail_dir = config.jails_dir().join(new_name);
+        Zfs::create_at(&target_dataset, &jail_dir)?;
+        let root = jail_dir.join("root");
+        Zfs::clone_at(&snapshot, &format!("{target_dataset}/root"), &root)?;
+        Ok(root)
     }
 }

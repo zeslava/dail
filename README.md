@@ -126,9 +126,10 @@ curl http://10.100.0.2:8090/
 # View logs
 doas dail logs filest
 
-# Rebuild after code changes
+# Replace the binary after code changes. Repeat runtime flags on replacement.
 cargo build --release
-doas dail run filest.dail --rebuild
+doas dail run filest.dail --rebuild --uid 1001 \
+  --mount /home/user/photos:/data/photos -e NS_photos=/data/photos
 
 # Stop
 doas dail stop filest
@@ -237,7 +238,7 @@ dail create web -p 8080:80                                  # port forwarding vi
 dail create app --uid 1001                                   # service user with specific UID/GID
 ```
 
-**`dail run`** — Create and start a jail in one step. Same options as `create`, plus `--rm`, `--build`, `--rebuild`.
+**`dail run`** — Create and start a jail in one step. Same options as `create`, plus `--rm`, `--build`, `--rebuild`, `--recreate`.
 
 ```bash
 dail run myjail                                             # create + start
@@ -247,7 +248,8 @@ dail run web --vnet --vnet-ip 10.0.0.5/24 --vnet-gateway 10.0.0.1
 dail run app --mount /data:/app --preset dev --limit maxproc=512
 dail run postgres.dail                                      # build + start, name from filename
 dail run postgres.dail --name pg                            # build with explicit name
-dail run postgres.dail --rebuild                            # rebuild from scratch
+dail run postgres.dail --rebuild                            # replace from build cache; skip RUN
+dail run postgres.dail --recreate                           # replace with a full build
 dail run https://github.com/user/repo.git --name app        # build from git repo
 dail run https://github.com/user/repo//jails/web --name web # build from subdirectory
 dail run web -p 8080:80                                     # port forwarding
@@ -255,6 +257,14 @@ dail run web -p 8080:80/tcp -p 5432:5432                    # multiple ports
 dail run app.dail --uid 1001                                 # service user with specific UID/GID
 dail run app.dail -w /app                                    # working dir for RUN/CMD (overrides WORKDIR)
 ```
+
+Without replacement flags, `dail run app.dail` builds only when the jail is absent. It starts an existing stopped jail and reports an already running jail without changing it. Recipe edits take effect on replacement.
+
+Both `--rebuild` and `--recreate` **stop and delete the working jail**, including data stored only in its root filesystem. Mounted host data is preserved. Repeat the required network, mount, environment, port, UID, and limit flags when replacing a jail. The two flags are mutually exclusive and require a `.dail` file, git URL, or `--build` source.
+
+`--rebuild` clones the last successful full build for this jail name, skips every `RUN`, replays `COPY` in recipe order, and reapplies current service and runtime configuration. It does not update the cache. Changes to `RUN`, removing previously copied files, and dependency updates require `--recreate`. Changes to a cached service account's name or UID/GID also require `--recreate`; this is checked before deleting the jail. Recipe contents, source files, and remote repositories are not hashed or automatically tracked.
+
+If the cache is missing or incompatible, `--rebuild` explains why and performs a full build. Compatibility requires the same FreeBSD base snapshot and GUID, architecture, jail type, and metadata format. Directory storage always performs a full build and has no ZFS acceleration.
 
 **`dail start`** / **`stop`** / **`restart`** — Manage jail state.
 
@@ -336,7 +346,7 @@ dail top myjail --once              # single snapshot
 
 ### Build
 
-**`dail build`** — Build a jail from a `.dail` file or git URL.
+**`dail build`** — Always run a full build from a `.dail` file or git URL and publish its ZFS build cache after success. The target jail must be absent. Full builds continue using the bootstrapped FreeBSD base and shared pkg downloads.
 
 ```bash
 dail build pg.dail --name myapp
@@ -350,8 +360,17 @@ dail build https://github.com/user/repo//jails/web --name web           # build 
 **`dail cache clean`** — Remove cached pkg packages and repository metadata.
 
 ```bash
-dail cache clean
+dail cache clean                 # pkg downloads and repository metadata only
+dail cache list --build          # generations, current status, clone/hold reasons
+dail cache prune --build         # unused old generations
+dail cache clean --build         # all unused generations, including current
 ```
+
+The ZFS build snapshot is taken after the full recipe finishes, the build jail stops, and temporary mounts are removed, before application startup. Application startup failure does not invalidate this cache. `dail rm` preserves it. Service readiness is not checked.
+
+Generations live at `<pool>/dail/build-cache/<jail-name>/<uuid>@ready`; metadata and the atomic current pointer live at `<root_dir>/build-cache/<jail-name>/`, outside the pkg cache. Both thin and thick ZFS jails use a child `root` dataset with an explicit mountpoint. The cache keeps the last successful full build plus older generations with dependent clones, ZFS holds, or user snapshots. Retention never destroys dependent clones, bases, or user-created snapshots; cleanup failure produces a warning without invalidating a successful build. Interrupted unused generations are removed on the next cache operation. Cache mutation and lifecycle operations share a process lock; writers across names are serialized to protect the shared state index.
+
+FreeBSD/ZFS integration checks are available as ignored tests; see [tests/README.md](tests/README.md).
 
 ### Shell Completions
 

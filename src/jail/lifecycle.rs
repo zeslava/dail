@@ -10,10 +10,11 @@ use crate::store::DailStore;
 pub struct JailLifecycle {
     config: GlobalConfig,
     store: DailStore,
+    _operation_lock: Option<crate::build::cache::OperationLock>,
 }
 
 /// Validate jail name: must start with letter, then letters/digits/underscore/hyphen.
-fn validate_jail_name(name: &str) -> Result<(), DailError> {
+pub(crate) fn validate_jail_name(name: &str) -> Result<(), DailError> {
     if name.is_empty() {
         return Err(DailError::Config("jail name cannot be empty".to_string()));
     }
@@ -37,15 +38,24 @@ fn validate_jail_name(name: &str) -> Result<(), DailError> {
 
 impl JailLifecycle {
     pub fn new(config: GlobalConfig) -> Result<Self, DailError> {
+        let lock = crate::build::cache::OperationLock::acquire(&config)?;
         let store = DailStore::new(&config)?;
-        Ok(Self { config, store })
+        Ok(Self {
+            config,
+            store,
+            _operation_lock: Some(lock),
+        })
     }
 
-    /// Create a lifecycle instance in read-only mode (shared lock, no reconcile).
+    /// Create a lifecycle instance without taking the writer operation lock.
     /// Suitable for ls, inspect, logs commands.
     pub fn new_readonly(config: GlobalConfig) -> Result<Self, DailError> {
         let store = DailStore::new_readonly(&config)?;
-        Ok(Self { config, store })
+        Ok(Self {
+            config,
+            store,
+            _operation_lock: None,
+        })
     }
 
     pub fn global_config(&self) -> &GlobalConfig {
@@ -71,6 +81,44 @@ impl JailLifecycle {
         tracing::info!("Jail root created at {}", root_path.display());
 
         let state = JailState::new(jail_config, root_path);
+        self.store.add(state.clone())?;
+        Ok(state)
+    }
+
+    pub fn register_root(
+        &mut self,
+        config: JailConfig,
+        root: std::path::PathBuf,
+    ) -> Result<JailState, DailError> {
+        validate_jail_name(&config.name)?;
+        if self.store.get(&config.name).is_some() {
+            return Err(DailError::JailAlreadyExists(config.name.clone()));
+        }
+        let state = JailState::new(config, root);
+        self.store.add(state.clone())?;
+        Ok(state)
+    }
+
+    pub fn create_cached(
+        &mut self,
+        config: JailConfig,
+        metadata: &crate::build::cache::Metadata,
+    ) -> Result<JailState, DailError> {
+        validate_jail_name(&config.name)?;
+        if self.store.get(&config.name).is_some() {
+            return Err(DailError::JailAlreadyExists(config.name.clone()));
+        }
+        let parent =
+            crate::storage::zfs_backend::ZfsBackend::jail_dataset(&self.config, &config.name)?;
+        let jail_dir = self.config.jails_dir().join(&config.name);
+        crate::freebsd::zfs::Zfs::create_at(&parent, &jail_dir)?;
+        let root = jail_dir.join("root");
+        crate::build::cache::BuildCache::new(&self.config, &config.name)?.restore(
+            metadata,
+            &format!("{parent}/root"),
+            &root,
+        )?;
+        let state = JailState::new(config, root);
         self.store.add(state.clone())?;
         Ok(state)
     }
@@ -129,13 +177,17 @@ impl JailLifecycle {
                     s.started_at = Some(chrono::Utc::now());
                 })?;
                 if let Some(ref cmd) = state.config.cmd {
-                    let status = JailSys::exec_foreground(
+                    self._operation_lock.take();
+                    let result = JailSys::exec_foreground(
                         &state.config.name,
                         cmd,
                         &state.config.env,
                         state.config.workdir.as_deref(),
-                    )?;
-                    return Ok(exit_code_from_status(status));
+                    );
+                    self._operation_lock =
+                        Some(crate::build::cache::OperationLock::acquire(&self.config)?);
+                    self.store = DailStore::new(&self.config)?;
+                    return Ok(exit_code_from_status(result?));
                 }
                 Ok(0)
             }
@@ -206,6 +258,9 @@ impl JailLifecycle {
         build_state.config.persist = true;
         build_state.config.network = crate::network::NetworkConfig::Inherit;
         build_state.config.cmd = None;
+        build_state.config.log_file = None;
+        build_state.config.env.clear();
+        build_state.config.limits.clear();
 
         match self.start_inner(&build_state) {
             Ok((jid, epair)) => {
@@ -355,20 +410,9 @@ impl JailLifecycle {
             std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o666))?;
         }
 
-        // 8. Write env file for rc.d scripts
-        if !state.config.env.is_empty() {
-            let env_dir = state.root_path.join("usr/local/etc/dail");
-            std::fs::create_dir_all(&env_dir)?;
-            let env_path = env_dir.join(format!("{}.env", state.config.name));
-            let content: String = state
-                .config
-                .env
-                .iter()
-                .map(|(k, v)| format!("export {k}=\"{v}\""))
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&env_path, content + "\n")?;
-        }
+        // Environment files are rewritten, including removal
+        // when ENV disappears. Service files use SERVICE names, not jail names.
+        crate::build::service::write_env(&state.root_path, &state.config.name, &state.config.env)?;
 
         Ok((jid, epair))
     }
@@ -399,7 +443,9 @@ impl JailLifecycle {
         }
 
         // Unmount thin jail skeleton + base (directory backend only)
-        if state.config.jail_type == JailType::Thin && self.config.storage_backend != StorageKind::Zfs {
+        if state.config.jail_type == JailType::Thin
+            && self.config.storage_backend != StorageKind::Zfs
+        {
             for dir in &["root", "tmp", "var", "etc"] {
                 let dst = state.root_path.join(dir);
                 if let Err(e) = NullfsMount::force_unmount(&dst) {
@@ -518,11 +564,18 @@ impl JailLifecycle {
             }
         }
 
-        // SAFETY: checked existence on line above; stop() doesn't remove from store
-        let state = self.store.get(name).unwrap().clone();
+        // stop() can auto-remove the jail; avoid a second destruction in that case.
+        let Some(state) = self.store.get(name).cloned() else {
+            return Ok(());
+        };
 
-        // Best-effort: remove jail from kernel if it lingers (e.g. persist without processes)
+        // Try lingering kernel state, then verify before destroying its filesystem.
         let _ = JailSys::remove(name);
+        if JailSys::list()?.iter().any(|j| j.name == name) {
+            return Err(DailError::Storage(format!(
+                "jail '{name}' remains in the kernel; refusing to remove its root"
+            )));
+        }
 
         let backend = storage::get_backend(&self.config);
         backend.destroy(&self.config, &state)?;

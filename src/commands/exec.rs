@@ -1,8 +1,8 @@
-use clap::Args;
-use clap_complete::engine::ArgValueCompleter;
 use crate::completions;
 use crate::jail::config::GlobalConfig;
 use crate::jail::lifecycle::JailLifecycle;
+use clap::Args;
+use clap_complete::engine::ArgValueCompleter;
 
 #[derive(Args)]
 #[command(after_long_help = "\
@@ -18,7 +18,7 @@ pub struct ExecArgs {
 
 pub fn run(args: ExecArgs) -> anyhow::Result<()> {
     let global = GlobalConfig::load()?;
-    let lifecycle = JailLifecycle::new(global)?;
+    let lifecycle = JailLifecycle::new_readonly(global)?;
 
     let cmd_refs: Vec<&str> = args.command.iter().map(|s| s.as_str()).collect();
     let status = lifecycle.exec(&args.name, &cmd_refs)?;

@@ -57,7 +57,10 @@ impl JailSys {
             "-c".to_string(),
             format!("name={}", params.name),
             format!("path={}", params.path.display()),
-            format!("host.hostname={}", params.hostname.as_deref().unwrap_or(&params.name)),
+            format!(
+                "host.hostname={}",
+                params.hostname.as_deref().unwrap_or(&params.name)
+            ),
         ];
 
         if let Some(ref ip) = params.ip4_addr {
@@ -75,9 +78,7 @@ impl JailSys {
             args.push(format!("{k}={v}"));
         }
 
-        let output = std::process::Command::new("jail")
-            .args(&args)
-            .output()?;
+        let output = std::process::Command::new("jail").args(&args).output()?;
 
         if !output.status.success() {
             return Err(JailError::CommandFailed(
@@ -123,25 +124,7 @@ impl JailSys {
             ));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        #[derive(Deserialize)]
-        struct JlsOutput {
-            #[serde(rename = "jail-information")]
-            jail_information: JlsJailInfo,
-        }
-        #[derive(Deserialize)]
-        struct JlsJailInfo {
-            jail: Vec<JailInfo>,
-        }
-
-        let parsed: JlsOutput =
-            serde_json::from_str(&stdout).map_err(|e| JailError::Parse(e.to_string()))?;
-
-        Ok(parsed.jail_information.jail)
+        parse_jail_list(&String::from_utf8_lossy(&output.stdout))
     }
 
     /// Execute a command inside a jail.
@@ -232,4 +215,40 @@ fn build_exec_args(
     };
     args.extend(["/bin/sh".to_string(), "-c".to_string(), script]);
     args
+}
+
+fn parse_jail_list(stdout: &str) -> Result<Vec<JailInfo>, JailError> {
+    if stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    #[derive(Deserialize)]
+    struct JlsOutput {
+        #[serde(rename = "jail-information")]
+        jail_information: JlsJailInfo,
+    }
+    #[derive(Deserialize)]
+    struct JlsJailInfo {
+        #[serde(default)]
+        jail: Vec<JailInfo>,
+    }
+    let parsed: JlsOutput =
+        serde_json::from_str(stdout).map_err(|e| JailError::Parse(e.to_string()))?;
+    Ok(parsed.jail_information.jail)
+}
+
+#[cfg(test)]
+mod jail_list_tests {
+    use super::*;
+    #[test]
+    fn stopped_jail_confirmation_accepts_empty_libxo_containers_and_rejects_bad_output() {
+        for stdout in [
+            "",
+            r#"{"jail-information": {}}"#,
+            r#"{"jail-information": {"jail": []}}"#,
+        ] {
+            assert!(parse_jail_list(stdout).expect("empty jail list").is_empty());
+        }
+        assert!(parse_jail_list("invalid").is_err());
+        assert!(parse_jail_list("{}").is_err());
+    }
 }

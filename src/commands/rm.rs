@@ -1,15 +1,17 @@
-use clap::Args;
-use clap_complete::engine::ArgValueCompleter;
 use crate::completions;
 use crate::jail::config::GlobalConfig;
 use crate::jail::lifecycle::JailLifecycle;
+use clap::Args;
+use clap_complete::engine::ArgValueCompleter;
 
 #[derive(Args)]
 #[command(after_long_help = "\
 Examples:
   dail rm myjail               Remove a stopped jail
   dail rm myjail --force       Stop and remove a running jail
-  dail rm --all --force        Remove all jails")]
+  dail rm --all --force        Remove all jails
+
+Build cache is preserved. Use dail cache clean --build to remove unused build generations.")]
 pub struct RmArgs {
     #[arg(add = ArgValueCompleter::new(completions::complete_jail_names))]
     pub name: Option<String>,
@@ -29,7 +31,11 @@ pub fn run(args: RmArgs) -> anyhow::Result<()> {
     let mut lifecycle = JailLifecycle::new(global)?;
 
     let names: Vec<String> = if args.all {
-        lifecycle.list().iter().map(|j| j.name().to_string()).collect()
+        lifecycle
+            .list()
+            .iter()
+            .map(|j| j.name().to_string())
+            .collect()
     } else {
         vec![args.name.unwrap()]
     };
