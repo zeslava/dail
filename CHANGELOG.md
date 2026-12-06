@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-06
+
 ### Added
 - Whole-filesystem ZFS build generations with atomic publication, compatibility metadata, interruption recovery, and clone/hold-aware retention.
 - `dail run --recreate` for a full replacement build and cache refresh.
