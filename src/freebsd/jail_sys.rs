@@ -452,7 +452,7 @@ fn shutdown_pending(
 // ps -J resolves only live jails. Read numeric JIDs directly on the host.
 fn host_processes() -> Result<Vec<(i32, i32)>, JailError> {
     let output = std::process::Command::new("ps")
-        .args(["-ax", "-o", "jid=,pid="])
+        .args(["-ax", "-o", "jid=", "-o", "pid="])
         .output()?;
     if !output.status.success() {
         return Err(JailError::CommandFailed(
@@ -528,6 +528,16 @@ fn wait_until_absent(
 #[cfg(test)]
 mod jail_list_tests {
     use super::*;
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn host_ps_reports_current_process_with_numeric_jid() {
+        let rows = host_processes().expect("FreeBSD ps output");
+        assert!(
+            rows.iter()
+                .any(|&(_, pid)| pid == std::process::id() as i32)
+        );
+    }
+
     #[test]
     fn zfs_waits_for_live_jails_and_processes_but_allows_empty_dying_prisons() {
         use crate::jail::config::StorageKind;
