@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 // 2 * net.inet.tcp.msl). A short process-exit timeout does not cover that phase.
 const JAIL_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const JAIL_RELEASE_POLL: Duration = Duration::from_millis(200);
+// Re-issue jail_remove while waiting: a single call can miss a dying prison.
+const JAIL_REMOVE_RETRY: Duration = Duration::from_secs(5);
 // Grace for services to shut down on SIGTERM before SIGKILL is sent.
 const JAIL_TERM_GRACE: Duration = Duration::from_secs(10);
 const JAIL_TERM_POLL: Duration = Duration::from_millis(200);
@@ -214,13 +216,21 @@ impl JailSys {
     pub fn wait_removed(name: &str, root: &std::path::Path) -> Result<(), JailError> {
         let started = Instant::now();
         let mut next_notice = Duration::ZERO;
+        let mut next_retry = Duration::ZERO;
         let absent = wait_until_absent(
             JAIL_RELEASE_TIMEOUT,
             || {
+                // One jail_remove can miss while kernel references are still
+                // draining; re-issue it periodically so a stuck dying prison
+                // gets another chance to be freed.
+                let elapsed = started.elapsed();
+                if elapsed >= next_retry {
+                    let _ = Self::remove(name);
+                    next_retry = elapsed + JAIL_REMOVE_RETRY;
+                }
                 let present = Self::list_inner(true)?
                     .iter()
                     .any(|j| j.name == name || std::path::Path::new(&j.path) == root);
-                let elapsed = started.elapsed();
                 if present && elapsed >= next_notice {
                     tracing::info!(
                         "Waiting for jail '{}' to release kernel references ({}s / {}s); network connections may still be in TIME_WAIT",
