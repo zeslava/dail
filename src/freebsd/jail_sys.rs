@@ -300,23 +300,39 @@ impl JailSys {
                         }
                     }
                 }
-                Ok(output) => out.push(format!(
-                    "  ps -J {} failed: {}",
-                    jail.jid,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )),
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("Invalid jail id") {
+                        // ps only accepts running jids; a dying prison has no
+                        // process table left to enumerate.
+                        out.push(
+                            "  processes: none (dying prison; ps rejects the jid)".to_string(),
+                        );
+                    } else {
+                        out.push(format!(
+                            "  ps -J {} failed: {}",
+                            jail.jid,
+                            stderr.trim()
+                        ));
+                    }
+                }
                 Err(e) => out.push(format!("  ps -J {} failed: {e}", jail.jid)),
             }
         }
         // TCP sockets referencing the jail address; for alias networks that is
         // the shared host address, so treat the count as an upper bound.
+        // Non-address values (e.g. "inherit" for inherit networks) carry no
+        // sockets to look up and are skipped.
         let ips: Vec<&str> = matching
             .iter()
             .map(|j| j.ip4.as_str())
-            .filter(|ip| !ip.is_empty())
+            .filter(|ip| !ip.is_empty() && ip.starts_with(|c: char| c.is_ascii_digit()))
             .collect();
         if ips.is_empty() {
-            out.push("  no jail IPv4 address recorded; socket check skipped".to_string());
+            out.push(
+                "  no jail IPv4 address to check (inherit network?); socket check skipped"
+                    .to_string(),
+            );
             return out;
         }
         match std::process::Command::new("netstat").args(["-an", "-f", "inet"]).output() {
