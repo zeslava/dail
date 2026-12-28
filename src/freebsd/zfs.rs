@@ -60,10 +60,10 @@ impl Zfs {
     }
 
     /// Jail teardown can release vnode references after jail(8) has returned.
-    /// Retry a busy root for up to 10 seconds, without force-unmounting it.
+    /// Retry a busy root for up to 120 seconds, without force-unmounting it.
     pub fn unmount_build_root(dataset: &str) -> Result<(), ZfsError> {
         retry_busy(
-            51,
+            601,
             || {
                 if Self::get_property(dataset, "mounted")? == "no" {
                     return Ok(());

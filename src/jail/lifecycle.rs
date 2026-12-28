@@ -535,7 +535,7 @@ impl JailLifecycle {
             let _ = NullfsMount::force_unmount(&root_path);
         }
 
-        JailSys::wait_removed(name, &root_path)?;
+        JailSys::wait_removed(name, &root_path, &self.config.storage_backend)?;
 
         let auto_remove = self
             .store
@@ -582,7 +582,7 @@ impl JailLifecycle {
 
         // Try lingering kernel state, then verify before destroying its filesystem.
         let _ = JailSys::remove(name);
-        JailSys::wait_removed(name, &state.root_path)?;
+        JailSys::wait_removed(name, &state.root_path, &self.config.storage_backend)?;
 
         let backend = storage::get_backend(&self.config);
         backend.destroy(&self.config, &state)?;

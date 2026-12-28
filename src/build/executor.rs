@@ -240,7 +240,7 @@ impl BuildExecutor {
         unmount_result?;
         stop_result?;
         if mode == BuildMode::Full && global.storage_backend == StorageKind::Zfs {
-            crate::freebsd::jail_sys::JailSys::wait_removed(&name, &root)?;
+            crate::freebsd::jail_sys::JailSys::wait_removed(&name, &root, &global.storage_backend)?;
             ensure_unmounted(&root)?;
             let state = lifecycle
                 .get(&name)

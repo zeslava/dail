@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 // 2 * net.inet.tcp.msl). A short process-exit timeout does not cover that phase.
 const JAIL_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const JAIL_RELEASE_POLL: Duration = Duration::from_millis(200);
-// Re-issue jail_remove while waiting: a single call can miss a dying prison.
-const JAIL_REMOVE_RETRY: Duration = Duration::from_secs(5);
 // Grace for services to shut down on SIGTERM before SIGKILL is sent.
 const JAIL_TERM_GRACE: Duration = Duration::from_secs(10);
 const JAIL_TERM_POLL: Duration = Duration::from_millis(200);
@@ -212,28 +210,22 @@ impl JailSys {
         parse_jail_list(&String::from_utf8_lossy(&output.stdout))
     }
 
-    /// jls normally hides dying prisons, which can still hold the root vnode.
-    pub fn wait_removed(name: &str, root: &std::path::Path) -> Result<(), JailError> {
+    pub fn wait_removed(
+        name: &str,
+        root: &std::path::Path,
+        storage: &crate::jail::config::StorageKind,
+    ) -> Result<(), JailError> {
         let started = Instant::now();
         let mut next_notice = Duration::ZERO;
-        let mut next_retry = Duration::ZERO;
         let absent = wait_until_absent(
             JAIL_RELEASE_TIMEOUT,
             || {
-                // One jail_remove can miss while kernel references are still
-                // draining; re-issue it periodically so a stuck dying prison
-                // gets another chance to be freed.
                 let elapsed = started.elapsed();
-                if elapsed >= next_retry {
-                    let _ = Self::remove(name);
-                    next_retry = elapsed + JAIL_REMOVE_RETRY;
-                }
-                let present = Self::list_inner(true)?
-                    .iter()
-                    .any(|j| j.name == name || std::path::Path::new(&j.path) == root);
+                let present =
+                    shutdown_pending(name, root, storage, Self::list_inner, host_processes)?;
                 if present && elapsed >= next_notice {
                     tracing::info!(
-                        "Waiting for jail '{}' to release kernel references ({}s / {}s); network connections may still be in TIME_WAIT",
+                        "Waiting for jail '{}' to shut down ({}s / {}s)",
                         name,
                         elapsed.as_secs(),
                         JAIL_RELEASE_TIMEOUT.as_secs()
@@ -253,7 +245,7 @@ impl JailSys {
             );
             let diagnostics = Self::release_diagnostics(name, root);
             if !diagnostics.is_empty() {
-                message.push_str("\nwhat is holding the prison:");
+                message.push_str("\nshutdown diagnostics:");
                 for line in diagnostics {
                     message.push('\n');
                     message.push_str(&line);
@@ -291,42 +283,16 @@ impl JailSys {
                 "jls -d: jid {} name '{}' path {}",
                 jail.jid, jail.name, jail.path
             ));
-            match std::process::Command::new("ps")
-                .args(["-o", "pid=,stat=,comm=", "-J", &jail.jid.to_string()])
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let procs: Vec<&str> = stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
+            match host_processes() {
+                Ok(rows) => {
+                    let pids: Vec<_> = rows
+                        .iter()
+                        .filter(|(jid, _)| *jid == jail.jid)
+                        .map(|(_, pid)| *pid)
                         .collect();
-                    if procs.is_empty() {
-                        out.push("  processes: none (held only by kernel references)".to_string());
-                    } else {
-                        for line in procs {
-                            out.push(format!("  process: {line}"));
-                        }
-                    }
+                    out.push(format!("  process IDs from host ps: {pids:?}"));
                 }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if stderr.contains("Invalid jail id") {
-                        // ps only accepts running jids; a dying prison has no
-                        // process table left to enumerate.
-                        out.push(
-                            "  processes: none (dying prison; ps rejects the jid)".to_string(),
-                        );
-                    } else {
-                        out.push(format!(
-                            "  ps -J {} failed: {}",
-                            jail.jid,
-                            stderr.trim()
-                        ));
-                    }
-                }
-                Err(e) => out.push(format!("  ps -J {} failed: {e}", jail.jid)),
+                Err(e) => out.push(format!("  host ps failed: {e}")),
             }
         }
         // TCP sockets referencing the jail address; for alias networks that is
@@ -345,7 +311,10 @@ impl JailSys {
             );
             return out;
         }
-        match std::process::Command::new("netstat").args(["-an", "-f", "inet"]).output() {
+        match std::process::Command::new("netstat")
+            .args(["-an", "-f", "inet"])
+            .output()
+        {
             Ok(output) if output.status.success() => {
                 let text = String::from_utf8_lossy(&output.stdout);
                 for ip in ips {
@@ -458,6 +427,60 @@ fn build_exec_args(
     args
 }
 
+// A dying prison can outlive its processes and the dataset mounted at
+// its recorded path. ZFS handles the actual unmount at destroy/publication.
+fn shutdown_pending(
+    name: &str,
+    root: &std::path::Path,
+    storage: &crate::jail::config::StorageKind,
+    list: impl Fn(bool) -> Result<Vec<JailInfo>, JailError>,
+    processes: impl FnOnce() -> Result<Vec<(i32, i32)>, JailError>,
+) -> Result<bool, JailError> {
+    let matches = |j: &JailInfo| j.name == name || std::path::Path::new(&j.path) == root;
+    let all = list(true)?;
+    let mut matching = all.iter().filter(|j| matches(j)).peekable();
+    if matching.peek().is_none() {
+        return Ok(false);
+    }
+    if *storage != crate::jail::config::StorageKind::Zfs || list(false)?.iter().any(matches) {
+        return Ok(true);
+    }
+    let rows = processes()?;
+    Ok(matching.any(|j| rows.iter().any(|(jid, _)| *jid == j.jid)))
+}
+
+// ps -J resolves only live jails. Read numeric JIDs directly on the host.
+fn host_processes() -> Result<Vec<(i32, i32)>, JailError> {
+    let output = std::process::Command::new("ps")
+        .args(["-ax", "-o", "jid=,pid="])
+        .output()?;
+    if !output.status.success() {
+        return Err(JailError::CommandFailed(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    parse_host_processes(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_host_processes(stdout: &str) -> Result<Vec<(i32, i32)>, JailError> {
+    if stdout.trim().is_empty() {
+        return Err(JailError::Parse("empty host process list".into()));
+    }
+    stdout
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| JailError::Parse(format!("invalid host ps row: {line}")))
+            };
+            Ok((number()?, number()?))
+        })
+        .collect()
+}
+
 fn parse_pid_list(stdout: &str) -> Vec<i32> {
     stdout
         .lines()
@@ -505,6 +528,35 @@ fn wait_until_absent(
 #[cfg(test)]
 mod jail_list_tests {
     use super::*;
+    #[test]
+    fn zfs_waits_for_live_jails_and_processes_but_allows_empty_dying_prisons() {
+        use crate::jail::config::StorageKind;
+        let check = |storage, live, ps: &str| {
+            shutdown_pending(
+                "app",
+                std::path::Path::new("/root"),
+                &storage,
+                |include_dying| {
+                    if include_dying || live {
+                        parse_jail_list(
+                            r#"{"jail-information":{"jail":[{"jid":160,"name":"old","path":"/root"},{"jid":161,"name":"app","path":"/other"}]}}"#,
+                        )
+                    } else {
+                        Ok(vec![])
+                    }
+                },
+                || parse_host_processes(ps),
+            )
+        };
+        assert!(!check(StorageKind::Zfs, false, " 0 1\n 162 44").expect("dying"));
+        assert!(check(StorageKind::Zfs, true, "").expect("live"));
+        assert!(check(StorageKind::Zfs, false, "160 22").expect("root"));
+        assert!(check(StorageKind::Zfs, false, "161 23").expect("name"));
+        assert!(check(StorageKind::Zfs, false, "bad").is_err());
+        assert!(check(StorageKind::Zfs, false, "").is_err());
+        assert!(check(StorageKind::Directory, false, "").expect("directory"));
+    }
+
     #[test]
     fn pid_list_ignores_headers_and_blank_lines() {
         assert_eq!(parse_pid_list("  123\n\n456\n"), vec![123, 456]);
