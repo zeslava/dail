@@ -236,13 +236,110 @@ impl JailSys {
             || started.elapsed(),
         )?;
         if !absent {
-            return Err(JailError::CommandFailed(format!(
-                "jail '{name}' is still present or dying after {} seconds; root {} cannot be reused yet (inspect jls -d and socket references)",
+            let mut message = format!(
+                "jail '{name}' is still present or dying after {} seconds; root {} cannot be reused yet",
                 JAIL_RELEASE_TIMEOUT.as_secs(),
                 root.display()
-            )));
+            );
+            let diagnostics = Self::release_diagnostics(name, root);
+            if !diagnostics.is_empty() {
+                message.push_str("\nwhat is holding the prison:");
+                for line in diagnostics {
+                    message.push('\n');
+                    message.push_str(&line);
+                }
+            }
+            return Err(JailError::CommandFailed(message));
         }
         Ok(())
+    }
+
+    /// Best-effort view of what keeps a removed prison alive, collected on
+    /// release timeout: live processes in the dying jid and TCP sockets that
+    /// still reference the jail address.
+    fn release_diagnostics(name: &str, root: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let matching = match Self::list_inner(true) {
+            Ok(jails) => jails
+                .into_iter()
+                .filter(|j| j.name == name || std::path::Path::new(&j.path) == root)
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                out.push(format!("jls -d failed: {e}"));
+                return out;
+            }
+        };
+        if matching.is_empty() {
+            out.push(
+                "jls -d shows no matching prison (it was released right after the timeout)"
+                    .to_string(),
+            );
+            return out;
+        }
+        for jail in &matching {
+            out.push(format!(
+                "jls -d: jid {} name '{}' path {}",
+                jail.jid, jail.name, jail.path
+            ));
+            match std::process::Command::new("ps")
+                .args(["-o", "pid=,stat=,comm=", "-J", &jail.jid.to_string()])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let procs: Vec<&str> = stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    if procs.is_empty() {
+                        out.push("  processes: none (held only by kernel references)".to_string());
+                    } else {
+                        for line in procs {
+                            out.push(format!("  process: {line}"));
+                        }
+                    }
+                }
+                Ok(output) => out.push(format!(
+                    "  ps -J {} failed: {}",
+                    jail.jid,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Err(e) => out.push(format!("  ps -J {} failed: {e}", jail.jid)),
+            }
+        }
+        // TCP sockets referencing the jail address; for alias networks that is
+        // the shared host address, so treat the count as an upper bound.
+        let ips: Vec<&str> = matching
+            .iter()
+            .map(|j| j.ip4.as_str())
+            .filter(|ip| !ip.is_empty())
+            .collect();
+        if ips.is_empty() {
+            out.push("  no jail IPv4 address recorded; socket check skipped".to_string());
+            return out;
+        }
+        match std::process::Command::new("netstat").args(["-an", "-f", "inet"]).output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for ip in ips {
+                    let total = text.lines().filter(|l| l.contains(ip)).count();
+                    let time_wait = text
+                        .lines()
+                        .filter(|l| l.contains(ip) && l.contains("TIME_WAIT"))
+                        .count();
+                    out.push(format!(
+                        "  TCP sockets involving {ip}: {total} total, {time_wait} TIME_WAIT (alias networks share the host address)"
+                    ));
+                }
+            }
+            Ok(output) => out.push(format!(
+                "  netstat failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(e) => out.push(format!("  netstat failed: {e}")),
+        }
+        out
     }
 
     /// Execute a command inside a jail.
