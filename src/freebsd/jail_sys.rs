@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 // 2 * net.inet.tcp.msl). A short process-exit timeout does not cover that phase.
 const JAIL_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const JAIL_RELEASE_POLL: Duration = Duration::from_millis(200);
+// Grace for services to shut down on SIGTERM before SIGKILL is sent.
+const JAIL_TERM_GRACE: Duration = Duration::from_secs(10);
+const JAIL_TERM_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum JailError {
@@ -124,6 +127,65 @@ impl JailSys {
             return Err(JailError::CommandFailed(stderr.to_string()));
         }
         Ok(())
+    }
+
+    /// PIDs of all processes inside a jail via `ps -o pid= -J <jid>`.
+    pub fn jail_pids(jid: i32) -> Vec<i32> {
+        std::process::Command::new("ps")
+            .args(["-o", "pid=", "-J", &jid.to_string()])
+            .output()
+            .map(|o| parse_pid_list(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    /// Stop all processes of a jail by name: SIGTERM, then SIGKILL for survivors.
+    ///
+    /// `jail -r` cannot remove a prison with live processes, so without this
+    /// step stop would only wait for the jail to disappear on its own.
+    /// Dying jails are included: their processes can still hold the root vnode.
+    /// Returns the number of processes signalled.
+    pub fn terminate_jail(name: &str) -> Result<usize, JailError> {
+        let jid = Self::list_inner(true)?
+            .iter()
+            .find(|j| j.name == name)
+            .map(|j| j.jid);
+        Ok(match jid {
+            Some(jid) => Self::terminate_processes(jid),
+            None => 0,
+        })
+    }
+
+    /// SIGTERM all processes of a jail, wait the grace period, then SIGKILL
+    /// whatever ignored SIGTERM. Returns the number of processes signalled.
+    pub fn terminate_processes(jid: i32) -> usize {
+        let pids = Self::jail_pids(jid);
+        if pids.is_empty() {
+            return 0;
+        }
+
+        // SAFETY: kill(2) by PID on the host; dail runs as root and jail
+        // processes belong to this host. ESRCH for exited processes is fine.
+        for pid in &pids {
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
+        }
+
+        let started = Instant::now();
+        while !Self::jail_pids(jid).is_empty() && started.elapsed() < JAIL_TERM_GRACE {
+            std::thread::sleep(JAIL_TERM_POLL);
+        }
+
+        let survivors = Self::jail_pids(jid);
+        if !survivors.is_empty() {
+            tracing::warn!(
+                "jail {jid}: {} process(es) ignored SIGTERM, sending SIGKILL",
+                survivors.len()
+            );
+            // SAFETY: same as above — kill(2) by PID as host root.
+            for pid in &survivors {
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+        }
+        pids.len()
     }
 
     /// List running jails via `jls --libxo json`.
@@ -273,6 +335,13 @@ fn build_exec_args(
     args
 }
 
+fn parse_pid_list(stdout: &str) -> Vec<i32> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
 fn parse_jail_list(stdout: &str) -> Result<Vec<JailInfo>, JailError> {
     if stdout.trim().is_empty() {
         return Ok(Vec::new());
@@ -313,6 +382,13 @@ fn wait_until_absent(
 #[cfg(test)]
 mod jail_list_tests {
     use super::*;
+    #[test]
+    fn pid_list_ignores_headers_and_blank_lines() {
+        assert_eq!(parse_pid_list("  123\n\n456\n"), vec![123, 456]);
+        assert!(parse_pid_list("").is_empty());
+        assert!(parse_pid_list("no numbers here").is_empty());
+    }
+
     #[test]
     fn stopped_jail_confirmation_accepts_empty_libxo_containers_and_rejects_bad_output() {
         for stdout in [

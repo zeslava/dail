@@ -492,6 +492,15 @@ impl JailLifecycle {
         let jail_type = state.config.jail_type;
         let has_ports = !state.config.ports.is_empty();
 
+        // Stop processes inside the jail before network teardown: `jail -r`
+        // cannot remove a prison with live processes, so without SIGTERM /
+        // SIGKILL escalation stop would only wait out the release timeout.
+        match JailSys::terminate_jail(name) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Stopped {n} process(es) in jail '{name}'"),
+            Err(e) => tracing::warn!("Failed to stop processes in jail '{name}': {e}"),
+        }
+
         if has_ports {
             crate::freebsd::pf::teardown_port_forwarding(name);
         }
